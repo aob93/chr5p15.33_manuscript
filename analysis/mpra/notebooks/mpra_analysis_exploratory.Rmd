@@ -1,0 +1,1529 @@
+---
+title: "Final 5p15.33 MPRA Analysis"
+output: html_notebook
+editor_options: 
+  chunk_output_type: inline
+---
+
+I have counted barcodes based on the 12bp tag + 20 bp of 3' downstream sequence for all cell lines, 
+was running into some issues with inter-replicate correlation - so I'll compare some filtering methods before and after which seems to clean things up a good bit
+
+```{r setup, message=FALSE, warning=FALSE}
+rm(list = ls())
+suppressMessages(library(tidyverse))
+suppressMessages(library(ggrepel))
+suppressMessages(library(viridis))
+suppressMessages(library(gplots))
+suppressMessages(library(stringr))
+suppressMessages(library(splitstackshape))
+#library(hrbrthemes)
+args <- commandArgs(trailingOnly=TRUE)
+
+detect_project_root <- function() {
+  current_input <- tryCatch(knitr::current_input(dir = TRUE), error = function(e) "")
+
+  candidates <- unique(Filter(
+    nzchar,
+    c(
+      getwd(),
+      normalizePath(file.path(getwd(), ".."), mustWork = FALSE),
+      normalizePath(file.path(getwd(), "../.."), mustWork = FALSE),
+      normalizePath(file.path(getwd(), "../../.."), mustWork = FALSE),
+      if (nzchar(current_input)) normalizePath(file.path(dirname(current_input), ".."), mustWork = FALSE) else "",
+      if (nzchar(current_input)) normalizePath(file.path(dirname(current_input), "../.."), mustWork = FALSE) else "",
+      if (nzchar(current_input)) normalizePath(file.path(dirname(current_input), "../../.."), mustWork = FALSE) else ""
+    )
+  ))
+
+  hits <- candidates[file.exists(file.path(candidates, "analysis", "mpra"))]
+  if (length(hits) == 0) {
+    stop("Could not detect the repository root.", call. = FALSE)
+  }
+
+  normalizePath(hits[[1]], mustWork = TRUE)
+}
+
+resolve_manifest_path <- function(raw_path, manifest_dir) {
+  candidates <- c(
+    raw_path,
+    file.path(manifest_dir, raw_path),
+    file.path(manifest_dir, basename(raw_path))
+  )
+
+  hits <- candidates[file.exists(candidates)]
+  if (length(hits) == 0) {
+    stop(paste("Could not resolve manifest path:", raw_path), call. = FALSE)
+  }
+
+  normalizePath(hits[[1]], mustWork = TRUE)
+}
+
+project_root <- detect_project_root()
+
+paths <- list(
+  oligo_annotation = file.path(project_root, "data", "mpra", "reference", "AOB.5p15.33.POOL.60K.txt"),
+  variant_annotation = file.path(project_root, "data", "mpra", "reference", "5p15_variants.txt"),
+  count_manifest_dir = file.path(project_root, "data", "mpra", "manifests"),
+  output_dir = file.path(project_root, "results", "mpra_notebook"),
+  qc_dir = file.path(project_root, "results", "mpra_notebook", "qc"),
+  tables_dir = file.path(project_root, "results", "mpra_notebook", "tables"),
+  figures_dir = file.path(project_root, "results", "mpra_notebook", "figures"),
+  supplementary_dir = file.path(project_root, "results", "mpra_notebook", "figures", "supplementary"),
+  chen_signal_file = file.path(project_root, "data", "external", "SNPs_with_Chen21_signals.txt"),
+  crispri_intersect_dir = file.path(project_root, "data", "external", "crispri_snp_intersect"),
+  crisprsurf_dir = file.path(project_root, "data", "external", "crisprsurf_output"),
+  crisprsurf_qc_dir = file.path(project_root, "results", "mpra_notebook", "figures", "crisprsurf_qc")
+)
+
+dir.create(paths$output_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paths$qc_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paths$tables_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paths$figures_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paths$supplementary_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paths$crisprsurf_qc_dir, recursive = TRUE, showWarnings = FALSE)
+
+run_external_sections <- identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")
+ldlink_token <- Sys.getenv("LDLINK_TOKEN", "")
+run_chen <- run_external_sections && file.exists(paths$chen_signal_file)
+run_ldlink <- run_external_sections && nzchar(ldlink_token)
+run_crispri <- run_external_sections && dir.exists(paths$crispri_intersect_dir)
+run_crisprsurf <- run_external_sections && dir.exists(paths$crisprsurf_dir)
+run_motifbreakr <- run_external_sections && identical(tolower(Sys.getenv("RUN_MOTIFBREAKR", "false")), "true")
+
+if (!file.exists(paths$oligo_annotation)) {
+  stop(paste("Missing MPRA oligo annotation:", paths$oligo_annotation), call. = FALSE)
+}
+
+if (!file.exists(paths$variant_annotation)) {
+  stop(paste("Missing MPRA variant annotation:", paths$variant_annotation), call. = FALSE)
+}
+
+if (!dir.exists(paths$count_manifest_dir)) {
+  stop(paste("Missing MPRA manifest directory:", paths$count_manifest_dir), call. = FALSE)
+}
+
+chr5_tags <- read.table(file = paths$oligo_annotation, header = T, sep = '\t', stringsAsFactors = T) 
+chr5_tags <- chr5_tags[,c(1,5)]
+chr5_tags <- chr5_tags[-which(duplicated(chr5_tags$Barcode)),]
+chr5_tags$Variant <- str_extract(string = chr5_tags$OligoID, pattern = "rs\\d*")
+colnames(chr5_tags) <- c("ID","Tag","Variant")
+chr5_tags <- chr5_tags[unique(chr5_tags$Tag),]
+chr5_tags <- chr5_tags %>%
+  mutate(Tag = paste0("cgccgtgtaataattctaga", Tag)) 
+
+vcf <- read.table(file = paths$variant_annotation, header = T, sep = '\t', stringsAsFactors = T)
+
+# merge 
+chr5_tags <- merge(chr5_tags, vcf, by.x = 'Variant', by.y = "ID", all.x = TRUE)
+
+# Create empty vector for type and strand
+chr5_tags$Type <- "X"
+chr5_tags$Strand <- "fwd"
+
+# Assign Type based on ID
+
+chr5_tags$Type[which(grepl('_ref_', chr5_tags$ID))] <- "ref"
+chr5_tags$Type[which(grepl('_alt_', chr5_tags$ID))] <- "alt"
+chr5_tags$Type[which(grepl('SCRAMBLE',chr5_tags$ID))] <- 'scramble'
+chr5_tags$Strand[which(grepl('REV',chr5_tags$ID))] <- 'rev'
+chr5_tags$Type_Strand = str_c(chr5_tags$Type, chr5_tags$Strand, sep = "_")
+
+# Filter out extra alternative alleles
+
+chr5_tags <- chr5_tags %>%
+  mutate(
+    oligo_allele = str_extract(ID, "(?<=ref_)[A-Z]|(?<=alt_)[A-Z]")
+  ) %>%
+  dplyr::filter(Type == "scramble" |
+         (!is.na(oligo_allele) & oligo_allele %in% c(REF, ALT)))
+
+#reading in table of RNA and DNA input files
+
+count_paths_files <- list.files(
+  path = paths$count_manifest_dir,
+  pattern = "_count_paths\\.txt$",
+  full.names = TRUE
+) %>%
+  sort()
+
+if (length(count_paths_files) == 0) {
+  stop(paste("No *_count_paths.txt files found in", paths$count_manifest_dir), call. = FALSE)
+}
+
+
+MPRA_data = tibble()
+
+chr5_tags$Tag <- tolower(chr5_tags$Tag)
+
+# The following code reads in the count summaries for each transfection
+# Variants should be filtered for low read coverage based on https://academic.oup.com/bioinformatics/article/34/5/787/4209990
+# THis paper treated fwd and rev orientations separately
+# They also removed variants with less than 5 reads on the referenece and alternale allelesz and where the sum of the two alleles were less than or equeal to 100 reads
+# I think its best to do this individually for each transfection
+# The scramble sequences are a little different - i want to apply a different kind of filter for these - maybe just keep the IQR of all scrambles across a transfection
+
+for (count_paths_file in count_paths_files) {
+  transfections = read_delim(file = count_paths_file, delim = '\t', col_names = T, col_types = cols())
+  count_paths_dir <- dirname(count_paths_file)
+  
+  # Extract cell line from count_paths_file
+  cell_line <- sub("_count_paths.txt", "", basename(count_paths_file))
+  
+  for (i in 1:nrow(transfections)){
+    rna_path <- resolve_manifest_path(as.character(transfections[i,'RNA']), count_paths_dir)
+    dna_path <- resolve_manifest_path(as.character(transfections[i,'DNA']), count_paths_dir)
+    rna_data <- read_delim(rna_path, col_names = T, delim = '\t', col_types = cols())
+    rna_data <- chr5_tags %>% left_join(rna_data, by = 'Tag')
+    dna_data <- read_delim(dna_path, col_names = T, delim = '\t', col_types = cols())
+    rna_data <- left_join(rna_data, dna_data, by = 'Tag', suffix = c("_RNA", "_DNA")) %>%
+                  # mutate(Variant_Strand = paste(Variant, Strand, sep = "_")) %>%
+                  # group_by(Variant_Strand) %>%
+                  # filter(Depth_DNA > quantile(Depth_DNA, .25, na.rm = T)) %>%
+                  # filter(Depth_RNA > quantile(Depth_RNA, .25, na.rm = T)) %>%
+                  # mutate(Pseudo_TPM_RNA = TPM_RNA + 1) %>%
+                  # mutate(Pseudo_TPM_DNA = TPM_DNA + 1) %>%
+                  # mutate(Ratio = Pseudo_TPM_RNA/Pseudo_TPM_DNA) %>%
+                  # filter(Depth_DNA > 30) %>%
+                  # filter(Depth_RNA > 30) %>%
+                  # ungroup() %>%
+                  mutate(Transfection = paste0('T', i)) %>%
+                  mutate(CellLine = cell_line)
+    MPRA_data <- bind_rows(MPRA_data, rna_data)
+  }
+}
+
+# This step actually appplies the filtering
+
+MPRA_data <- MPRA_data %>%
+  mutate(CellTrans = paste(CellLine, Transfection, sep = "_"))
+CellTrans <- unique(MPRA_data$CellTrans)
+
+for (CT in CellTrans) {
+  MPRA_filtered <- MPRA_data %>%
+    dplyr::filter(CellTrans == CT)
+  
+  plot(density(log2(MPRA_filtered$Depth_RNA), na.rm = TRUE), 
+       main = paste("Density Plot for", CT))
+  # Add a red vertical line at log2(30)
+      abline(v = log2(30), col = "red", lwd = 2)
+}
+
+MPRA_data_variants <- MPRA_data %>%
+  mutate(Variant_Strand = paste(Variant, Strand, sep = "_")) %>%
+      group_by(Variant_Strand, Transfection) %>%
+      # filter(TPM_DNA >= 8) %>%
+      # filter(TPM_RNA >= 8) %>%
+      dplyr::mutate(TPM_RNA = TPM_RNA + 1,
+                    TPM_DNA = TPM_DNA + 1) %>%
+      dplyr::filter(Depth_DNA >= 30) %>%
+      dplyr::filter(Depth_RNA >= 30) %>%
+      mutate(TotalCountVariantDNA = sum(Depth_DNA)) %>%
+      mutate(TotalCountVariantRNA = sum(Depth_RNA)) %>%
+      ungroup()
+    
+
+df_summary <- MPRA_data_variants %>%
+  group_by(CellLine, Transfection) %>%
+  summarize(mean_TPM = median(TotalCountVariantRNA, na.rm = TRUE))
+
+```
+
+Correlation matrices
+
+```{r}
+# Load necessary libraries
+library(dplyr)
+library(tidyr)
+library(corrplot)
+
+# Assuming your data frame is named `MPRA_data` with columns 'CellLine', 'Transfection', 'Exp', 'Tag', and 'Pool'
+# Create a combined column for CellLine, Pool, and Transfection
+MPRA_data_variants <- MPRA_data_variants %>%
+  mutate(CellTrans = paste(CellLine, Transfection, sep = "_")) %>%
+  
+  # group by CellLine for row ID + median normalization
+  group_by(CellLine) %>%
+  
+  # row index
+  mutate(RowID = row_number()) %>%
+  
+  # **median-normalize RNA TPM per cell line**
+  mutate(
+    RNA_median = median(TPM_RNA, na.rm = TRUE),
+    RNA_TPM_norm = TPM_RNA / RNA_median
+  ) %>%
+  
+  ungroup() %>%
+  group_by(CellTrans) %>%
+  # compute ratios using normalized RNA TPM
+  mutate(
+    Ratio = RNA_TPM_norm / TPM_DNA,
+    MedianRatio = median(Ratio, na.rm = TRUE),
+    AdjustedRatio = Ratio / MedianRatio
+  ) %>%
+  
+  # scale AdjustedRatio so median = 1 (your original step)
+  mutate(
+    AdjustedRatio = AdjustedRatio * (1 / median(AdjustedRatio, na.rm = TRUE)),
+    AdjustedExp = log2(AdjustedRatio),
+    log2Ratio = log2(Ratio)
+  ) %>%
+  ungroup()
+
+
+
+# Function to compute and plot correlation matrix for each pool
+compute_and_plot_cor_matrix <- function(data, cell_line) {
+  # Filter data for the specific pool
+  pool_data <- data %>%
+    dplyr::filter(CellLine == cell_line)
+  
+  # Pivot the data to a wider format to have CellTrans as columns
+  mpra_wide <- pool_data %>%
+    dplyr::select(Tag, CellTrans, log2Ratio) %>%
+    tidyr::pivot_wider(names_from = CellTrans, values_from = log2Ratio) %>%
+    dplyr::select(-Tag)
+  
+  # Compute the Pearson correlation matrix
+  cor_matrix <- stats::cor(mpra_wide, use = "pairwise.complete.obs", method = "pearson")
+  
+  # Median Pearson's r from upper triangle (exclude diagonal)
+  median_r <- stats::median(cor_matrix[upper.tri(cor_matrix)], na.rm = TRUE)
+  plot_title <- sprintf("%s — Pearson correlation matrix (median r = %.3f)", cell_line, median_r)
+
+  # Plot to PDF
+  pdf(file.path(paths$qc_dir, paste0("MA_correlation_matrix_plot_", cell_line, ".pdf")), width = 20, height = 20)
+  corrplot::corrplot(
+    cor_matrix, method = "color", type = "upper",
+    tl.col = "black", tl.srt = 45, addCoef.col = "black", number.cex = 0.7,
+    title = plot_title, mar = c(0, 0, 2, 0)  # add top margin for title
+  )
+  dev.off()
+  
+  # Also display in RStudio Viewer
+  corrplot::corrplot(
+    cor_matrix, method = "color", type = "upper",
+    tl.col = "black", tl.srt = 45, addCoef.col = "black", number.cex = 0.7,
+    title = plot_title, mar = c(0, 0, 2, 0)
+  )
+}
+
+# Get unique CellLines
+cells <- unique(MPRA_data_variants$CellLine)
+
+# Apply the function for each pool
+lapply(cells, function(cell) compute_and_plot_cor_matrix(MPRA_data_variants, cell))
+
+```
+
+```{r}
+MPRA_data_clean <- MPRA_data_variants  %>%
+  dplyr::filter(
+    !(CellLine == "PANC1" & Transfection == "T2") &
+      !(CellLine == "MP2_Oct_rerun") &
+        !(CellLine == "MP2" & Transfection == "T3") &
+          !(CellLine == "MP2_Fresh" & Transfection == "T1" & Transfection == "T4")
+    )
+```
+
+```{r}
+# Create an empty data frame to store the averages
+averages_scramle_ratio <- data.frame(CellLine = character(),
+                       Average = numeric())
+
+# Get the unique cell lines
+cell_lines <- unique(MPRA_data_clean$CellLine)
+
+# Loop through each cell line
+for (cell_line in cell_lines) {
+  # Calculate the mean for the current cell line and 'scramble' type
+  avg <- median(MPRA_data_clean$AdjustedRatio[which(MPRA_data_clean$CellLine == cell_line & MPRA_data_clean$Type == "scramble")], na.rm = T)
+  
+  # Store the average in the averages data frame
+  averages_scramle_ratio <- rbind(averages_scramle_ratio, data.frame(CellLine = cell_line, Average = avg))
+}
+
+# Print the averages data frame
+print(averages_scramle_ratio)
+```
+
+Remove outlier replicates
+
+
+
+Updated Regression
+
+```{r}
+# Load necessary libraries
+library(lmtest)
+library(sandwich)
+library(dplyr)
+
+options(warn = 1)
+
+# Code in covariate vectors as factors
+MPRA_data_clean <- MPRA_data_clean %>%
+  group_by(Variant) %>%
+  mutate(Type = as.factor(Type), 
+         Transfection = as.factor(Transfection), 
+         Strand = as.factor(Strand)) %>%
+  mutate(TypeNumeric = ifelse(Type == "alt", 1, 
+                        ifelse(Type == "ref", 0, 
+                        NA_real_))) %>%  # NA_real_ ensures the output is numeric
+  ungroup()
+
+# Get the unique cell lines
+cell_lines <- unique(MPRA_data_clean$CellLine)
+
+# Create an empty list to store the results data frames for each cell line
+results_list <- list()
+
+# Loop through each cell line and process all variants at once
+for (cell_line in cell_lines) {
+  # Subset the data for the current cell line
+  data_subset <- MPRA_data_clean %>% 
+    dplyr::filter(CellLine == cell_line)
+  
+  # Get the unique Variants and filter data for 'ref' and 'alt' types
+  filtered_data <- data_subset %>%
+    dplyr::filter(Type %in% c("ref", "alt"))
+  
+  # Check if there are both 'ref' and 'alt' types present for each variant
+  variant_counts <- filtered_data %>%
+    group_by(Variant) %>%
+    summarize(n_types = n_distinct(Type), .groups = 'drop') %>%
+    dplyr::filter(n_types == 2) %>%
+    pull(Variant)
+  
+  # Only process variants with both 'ref' and 'alt'
+  filtered_data <- filtered_data %>%
+    dplyr::filter(Variant %in% variant_counts)
+  
+  # Perform model fitting and calculate log2 fold change for all valid variants
+  results <- filtered_data %>%
+    group_by(Variant) %>%
+    do({
+      Variant_data <- .
+      
+      # Check that both factors (TypeNumeric, Transfection) have more than one level
+      if (n_distinct(Variant_data$TypeNumeric) > 1 && n_distinct(Variant_data$Transfection) > 1) {
+        # Fit the model
+        glm_fit <- glm(AdjustedRatio ~ TypeNumeric + Transfection + Strand, data = Variant_data)
+        model_used <- "TypeNumeric + Transfection + Strand"
+        
+        # Perform the two-sided Wald test with robust sandwich type variance estimate
+        wald_test <- tryCatch({
+          coeftest(glm_fit, vcov = sandwich::vcovHC(glm_fit, type = "HC3"))
+        }, error = function(e) {
+          warning("Model fitting failed due to numerical instability.")
+          return(NULL)
+        })
+        
+        # Check if wald_test is NULL or not a matrix
+        if (is.null(wald_test) || !is.matrix(wald_test)) {
+          p_value <- NA
+        } else {
+          p_value <- wald_test[2, "Pr(>|z|)"]  # Extract p-value from Wald test
+        }
+        
+        # Calculate log2 fold change
+        log2_fold_change <- log2(median(Variant_data$AdjustedRatio[Variant_data$Type == "alt"], na.rm = TRUE) / 
+                                 median(Variant_data$AdjustedRatio[Variant_data$Type == "ref"], na.rm = TRUE))
+        
+        # Calculate Ref_v_Scramble_PValue and Alt_v_Scramble_Pvalue based on adjusted glm_fit
+        scramble_data <- data_subset %>% dplyr::filter(Type == "scramble")
+        Q1 <- as.numeric(quantile(scramble_data$AdjustedExp, 0.25, na.rm = TRUE))
+        Q3 <- as.numeric(quantile(scramble_data$AdjustedExp, 0.75, na.rm = TRUE))
+        IQR <- Q3 - Q1
+        upper_limit <- Q3 + IQR
+        lower_limit <- Q1 - IQR
+        ref_activator <- if_else(median(Variant_data$AdjustedExp[Variant_data$Type == "ref"], na.rm = TRUE) > Q3,  "Y",  "N")
+        ref_supressor <- if_else(median(Variant_data$AdjustedExp[Variant_data$Type == "ref"], na.rm = TRUE) < Q1,  "Y",  "N")
+        alt_activator <- if_else(median(Variant_data$AdjustedExp[Variant_data$Type == "alt"], na.rm = TRUE) > Q3,  "Y",  "N")
+        alt_supressor <- if_else(median(Variant_data$AdjustedExp[Variant_data$Type == "alt"], na.rm = TRUE) < Q1,  "Y",  "N")
+        
+        # Calculate average Exp values
+        avg_ref_exp <- median(Variant_data$AdjustedExp[Variant_data$Type == "ref"], na.rm = TRUE)
+        avg_alt_exp <- median(Variant_data$AdjustedExp[Variant_data$Type == "alt"], na.rm = TRUE)
+        
+        # Store the results for the current Variant
+        data.frame(Variant_ID = Variant_data$Variant,
+                   CellLine = cell_line,
+                   Log2FoldChange = log2_fold_change,
+                   PValue = p_value,
+                   MPRA_Significant = "N", 
+                   model_used = model_used, 
+                   ref_activator = ref_activator,
+                   ref_supressor = ref_supressor,
+                   alt_activator = alt_activator,
+                   alt_supressor = alt_supressor,
+                   upper_limit = upper_limit,
+                   lower_limit = lower_limit,
+                   Avg_Ref_Exp = avg_ref_exp,
+                   Avg_Alt_Exp = avg_alt_exp)
+      } else {
+        return(NULL) # Skip if factors don't have more than one level
+      }
+    }) %>%
+    ungroup()
+  
+  # Perform FDR correction on the p-values (excluding NAs) for each test
+  results <- results %>%
+    mutate(FDR = p.adjust(PValue, method = "fdr"))
+  
+  # Update MPRA_Significant based on the FDR and activator/suppressor values
+  results$MPRA_Significant <- ifelse((results$ref_activator == "Y" | results$ref_supressor == "Y" | 
+                                      results$alt_activator == "Y" | results$alt_supressor == "Y") & 
+                                     results$FDR <= 0.01, "Y", "N")
+  
+  # Append the results data frame for the current cell line to the list
+  results_list[[cell_line]] <- results
+}
+
+# Combine the results for all cell lines
+combined_results <- do.call(rbind, results_list)
+
+# Write the combined results data frame as a CSV file
+write.csv(combined_results, file.path(paths$tables_dir, "combined_results_initial.csv"), row.names = FALSE)
+
+# Process combined results to separate and group by rsID and Orientation
+# combined_results <- combined_results %>%
+#   group_by(Variant, CellLine) %>%
+#   mutate(
+#     fwd_MPRA_Significant = any(MPRA_Significant == "Y" & Orientation == "fwd"),
+#     rev_MPRA_Significant = any(MPRA_Significant == "Y" & Orientation == "rev"),
+#     both_MPRA_Significant = all(MPRA_Significant == "Y" & Orientation %in% c("fwd", "rev"))
+#   ) %>%
+#   ungroup()
+
+
+```
+
+112325_edit
+
+```{r}
+# Load necessary libraries
+library(lmtest)
+library(sandwich)
+library(dplyr)
+
+options(warn = 1)
+
+## Pre-processing ----------------------------------------------------------
+
+MPRA_data_clean <- MPRA_data_clean %>%
+  group_by(Variant) %>%
+  mutate(
+    Type        = as.factor(Type),
+    Transfection = as.factor(Transfection),
+    Strand      = as.factor(Strand),
+    TypeNumeric = ifelse(Type == "alt", 1,
+                   ifelse(Type == "ref", 0, NA_real_))
+  ) %>%
+  ungroup()
+
+cell_lines   <- unique(MPRA_data_clean$CellLine)
+results_list <- list()
+
+## Per–cell line, per–variant loop ----------------------------------------
+
+for (cell_line in cell_lines) {
+  message("Processing cell line: ", cell_line)
+
+  # Subset for this cell line
+  data_subset <- MPRA_data_clean %>%
+    dplyr::filter(CellLine == cell_line)
+
+  # Scramble distribution for this cell line (used for all variants)
+  scramble_data <- data_subset %>% dplyr::filter(Type == "scramble")
+  if (nrow(scramble_data) > 0) {
+    Q1  <- as.numeric(quantile(scramble_data$AdjustedRatio, 0.25, na.rm = TRUE))
+    Q3  <- as.numeric(quantile(scramble_data$AdjustedRatio, 0.75, na.rm = TRUE))
+    IQR <- Q3 - Q1
+    upper_limit <- Q3 + IQR
+    lower_limit <- Q1 - IQR
+    median_scramble <- median(scramble_data$AdjustedRatio)
+  } else {
+    Q1 <- Q3 <- IQR <- upper_limit <- lower_limit <- NA_real_
+    median_scramble <- NA_real_
+  }
+
+  # Only ref/alt
+  filtered_data <- data_subset %>%
+    dplyr::filter(Type %in% c("ref", "alt"))
+
+  # Variants with both ref and alt
+  valid_variants <- filtered_data %>%
+    group_by(Variant) %>%
+    summarize(n_types = n_distinct(Type), .groups = "drop") %>%
+    dplyr::filter(n_types == 2) %>%
+    pull(Variant)
+
+  message("  Valid variants (ref+alt): ", length(valid_variants))
+
+  # Container for this cell line’s results
+  cell_results <- vector("list", length(valid_variants))
+  idx <- 1
+
+  for (v in valid_variants) {
+    Variant_data <- filtered_data %>% dplyr::filter(Variant == v)
+
+    # Require variation in TypeNumeric and Transfection (keep or relax as you wish)
+    if (n_distinct(Variant_data$TypeNumeric) <= 1 ||
+        n_distinct(Variant_data$Transfection) <= 1) {
+      next
+    }
+
+    # Fit model
+    glm_fit <- tryCatch(
+      glm(AdjustedRatio ~ TypeNumeric + Transfection + Strand,
+          data = Variant_data),
+      error = function(e) {
+        warning("Model failed for variant ", v, " in cell line ", cell_line,
+                ": ", conditionMessage(e))
+        return(NULL)
+      }
+    )
+
+    if (is.null(glm_fit)) {
+      next
+    }
+
+    # Robust Wald test
+    wald_test <- tryCatch(
+      coeftest(glm_fit, vcov = sandwich::vcovHC(glm_fit, type = "HC3")),
+      error = function(e) {
+        warning("Wald test failed for variant ", v, " in cell line ", cell_line,
+                ": ", conditionMessage(e))
+        return(NULL)
+      }
+    )
+
+    if (is.null(wald_test) || !is.matrix(wald_test)) {
+      p_value <- NA_real_
+    } else {
+      # 2nd row assumed to be TypeNumeric
+      p_value <- wald_test[2, "Pr(>|z|)"]
+    }
+
+    # log2 fold change alt/ref
+    log2_fold_change <- log2(
+      median(Variant_data$AdjustedRatio[Variant_data$Type == "alt"], na.rm = TRUE) /
+      median(Variant_data$AdjustedRatio[Variant_data$Type == "ref"], na.rm = TRUE)
+    )
+    
+
+    # Activator / suppressor flags vs scramble
+    ref_med <- median(Variant_data$AdjustedRatio[Variant_data$Type == "ref"], na.rm = TRUE)
+    alt_med <- median(Variant_data$AdjustedRatio[Variant_data$Type == "alt"], na.rm = TRUE)
+    
+        # Activator / suppressor flags vs scramble
+    ref_med <- median(Variant_data$AdjustedRatio[Variant_data$Type == "ref"], na.rm = TRUE)
+    alt_med <- median(Variant_data$AdjustedRatio[Variant_data$Type == "alt"], na.rm = TRUE)
+
+    if (!is.na(median_scramble) && median_scramble > 0 && ref_med > 0) {
+      log2_fc_ref_vs_scramble <- log2(ref_med / median_scramble)
+    } else {
+      log2_fc_ref_vs_scramble <- NA_real_
+    }
+
+    if (!is.na(median_scramble) && median_scramble > 0 && alt_med > 0) {
+      log2_fc_alt_vs_scramble <- log2(alt_med / median_scramble)
+    } else {
+      log2_fc_alt_vs_scramble <- NA_real_
+    }
+
+    ref_activator <- if_else(!is.na(Q3) & ref_med > Q3, "Y", "N")
+    ref_supressor <- if_else(!is.na(Q1) & ref_med < Q1, "Y", "N")
+    alt_activator <- if_else(!is.na(Q3) & alt_med > Q3, "Y", "N")
+    alt_supressor <- if_else(!is.na(Q1) & alt_med < Q1, "Y", "N")
+
+
+    ref_activator <- if_else(!is.na(Q3) & ref_med > Q3, "Y", "N")
+    ref_supressor <- if_else(!is.na(Q1) & ref_med < Q1, "Y", "N")
+    alt_activator <- if_else(!is.na(Q3) & alt_med > Q3, "Y", "N")
+    alt_supressor <- if_else(!is.na(Q1) & alt_med < Q1, "Y", "N")
+
+    # Store row
+        cell_results[[idx]] <- data.frame(
+      Variant_ID              = v,
+      CellLine                = cell_line,
+      Log2FoldChange          = log2_fold_change,              # alt vs ref
+      Log2FC_Ref_vs_Scramble  = log2_fc_ref_vs_scramble,       # NEW
+      Log2FC_Alt_vs_Scramble  = log2_fc_alt_vs_scramble,       # NEW
+      PValue                  = p_value,
+      MPRA_Significant        = "N",
+      model_used              = "TypeNumeric + Transfection + Strand",
+      ref_activator           = ref_activator,
+      ref_supressor           = ref_supressor,
+      alt_activator           = alt_activator,
+      alt_supressor           = alt_supressor,
+      upper_limit             = upper_limit,
+      lower_limit             = lower_limit,
+      Avg_Ref_Exp             = ref_med,
+      Avg_Alt_Exp             = alt_med,
+      median_scramble = median_scramble,
+      stringsAsFactors        = FALSE
+    )
+
+
+    idx <- idx + 1
+  }
+
+  # Bind this cell line’s rows
+  cell_results_df <- bind_rows(cell_results)
+
+  if (nrow(cell_results_df) == 0) {
+    warning("No usable variants for cell line ", cell_line)
+    next
+  }
+
+  # FDR within cell line
+  cell_results_df <- cell_results_df %>%
+    mutate(FDR = p.adjust(PValue, method = "fdr"))
+
+  cell_results_df$MPRA_Significant <- ifelse(
+    (cell_results_df$ref_activator == "Y" |
+       cell_results_df$ref_supressor == "Y" |
+       cell_results_df$alt_activator == "Y" |
+       cell_results_df$alt_supressor == "Y") &
+      cell_results_df$FDR <= 0.01,
+    "Y", "N"
+  )
+
+  # Store per-cell line results
+  results_list[[cell_line]] <- cell_results_df
+}
+
+## Combine and write -------------------------------------------------------
+
+combined_results <- bind_rows(results_list)
+combined_results <- combined_results %>%
+  mutate(rsID = Variant_ID)
+
+write.csv(combined_results, file.path(paths$tables_dir, "combined_results.csv"), row.names = FALSE)
+
+
+```
+
+Open to Excel with a sheet per cell line
+
+```{r}
+library(openxlsx)
+
+# Suppose your dataframe is combined_results with a column "CellLine"
+wb <- createWorkbook()
+
+cell_lines <- unique(combined_results$CellLine)
+
+for (cl in cell_lines) {
+  addWorksheet(wb, sheetName = cl)
+  
+  sheet_data <- combined_results[combined_results$CellLine == cl, ]
+  
+  writeData(wb, sheet = cl, x = sheet_data)
+}
+
+saveWorkbook(wb, file = file.path(paths$tables_dir, "MPRA_results_by_cellline.xlsx"), overwrite = TRUE)
+
+```
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(viridis)
+library(forcats)
+
+
+
+
+MPRA_Chen_Signals <- read.table(file = paths$chen_signal_file, header = T, sep = "\t")
+
+# --- NEW: order SNPs from MPRA_Chen_Signals ---
+ordered_snps <- MPRA_Chen_Signals %>%
+  arrange(Signal_Pos, Pos) %>%
+  pull(rsID) %>%
+  unique()
+
+
+
+# --- apply ordering to your heatmap dataset ---
+heat_df <- combined_results %>%
+  dplyr::filter(Variant_ID %in% ordered_snps) %>%
+  mutate(
+    Variant_ID = factor(Variant_ID, levels = ordered_snps),
+    CellLine   = factor(CellLine)
+  ) %>%
+  mutate(
+    AllelicDirection = case_when(
+      Log2FoldChange >  0 ~ "alt_higher",
+      Log2FoldChange <  0 ~ "ref_higher",
+      TRUE                ~ "no_change"
+    ),
+    ScrambleLog2 = case_when(
+      AllelicDirection == "alt_higher" ~ Log2FC_Alt_vs_Scramble,
+      AllelicDirection == "ref_higher" ~ Log2FC_Ref_vs_Scramble,
+      TRUE                             ~ NA_real_
+    ),
+    SizeMetric = abs(ScrambleLog2)
+  )
+
+heat_df <- heat_df %>%
+  dplyr::filter(!CellLine %in% c("293T", "C283T", "MP2_Fresh")) %>%
+  mutate(
+    CellLine = forcats::fct_relevel(
+      CellLine,
+      "PANC1", "MP2", "UACC1113", "UACC903",
+      "A549", "H520", "UMUC3", "HTB9"
+    )
+  )
+
+# ---  heatmap code stays the same (except for ordered Variant_ID) ---
+heatmap <- ggplot(heat_df, aes(x = Variant_ID, y = CellLine)) +
+  geom_tile(fill = "grey95", color = "white") +
+  geom_tile(aes(fill = Log2FoldChange)) +
+  scale_fill_gradient2(
+    low = "black",
+    mid = "gray90",
+    high = "white",
+    midpoint = 0,
+    name = "log2FC"
+  ) +
+  coord_fixed() +
+  labs(
+    x = "Variant",
+    y = "Cell line"
+  ) +
+  theme_bw() +
+  theme(
+    text = element_text(size = 5),
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+
+ggsave(file.path(paths$figures_dir, "heatmap_11_signals.pdf"),
+       heatmap,
+       width = 7.2,   # inches (double column)
+       height = 3.0,  # adjust 1.6–3.0 depending on text
+       units = "in")
+
+```
+
+Trialling with different color scales per signal
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(dplyr)
+library(ggplot2)
+library(purrr)
+library(patchwork)
+
+# make sure Signal_Pos is present in heat_df
+# if not, join it in from MPRA_Chen_Signals:
+# heat_df <- heat_df %>%
+#   left_join(MPRA_Chen_Signals %>% select(rsID, Signal_Pos),
+#             by = c("Variant_ID" = "rsID"))
+
+# get ordered unique signal positions
+signal_levels <- heat_df %>%
+  distinct(Signal_Pos) %>%
+  arrange(Signal_Pos) %>%
+  pull(Signal_Pos)
+
+# split into a list by signal
+heat_list <- split(heat_df, heat_df$Signal_Pos)
+
+make_signal_plot <- function(df_signal, signal_label) {
+  ggplot(df_signal, aes(x = Variant_ID, y = CellLine)) +
+    geom_tile(aes(fill = Log2FoldChange), color = "white") +
+    scale_fill_gradient2(
+      low = "black",
+      mid = "gray90",
+      high = "white",
+      midpoint = 0,
+      name = "log2FC"
+    ) +
+    coord_fixed() +
+    labs(
+      title = paste("Signal", signal_label),
+      x = "Variant",
+      y = "Cell line"
+    ) +
+    theme_bw() +
+    theme(
+      panel.grid = element_blank(),
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      legend.position = "right"
+    )
+}
+
+plot_list <- map(
+  signal_levels,
+  ~ make_signal_plot(
+      df_signal    = heat_list[[as.character(.x)]],
+      signal_label = .x
+    )
+)
+
+library(patchwork)
+
+# simplest: stack vertically
+combined_plot <- wrap_plots(plot_list, ncol = 1)
+
+combined_plot
+
+```
+
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# Sort the data by Exp values in descending order
+MPRA_data_clean_sorted <- MPRA_data_variants %>%
+  group_by(CellLine, Variant_Strand, Type_Strand) %>%
+  mutate(Avg_Exp = median(AdjustedExp)) %>%
+  ungroup() %>%
+  group_by(CellLine) %>%
+  arrange(desc(Avg_Exp)) %>%
+  mutate(Rank = row_number()) %>%
+  ungroup()
+
+# Define limits for each CellLine where Type == "scramble"
+limits <- MPRA_data_clean_sorted %>%
+  dplyr::filter(Type == "scramble") %>%  # Consider only rows where Type is "scramble"
+  group_by(CellLine) %>%          # Group by CellLine
+  summarise(
+    Q1 = quantile(AdjustedExp, 0.25),   # Calculate Q1
+    Q3 = quantile(AdjustedExp, 0.75),   # Calculate Q3
+    IQR = IQR(AdjustedExp),             # Calculate IQR
+    upper_limit = Q3 + IQR(AdjustedExp), # Define upper limit
+    lower_limit = Q1 - IQR(AdjustedExp)  # Define lower limit
+  ) %>%
+  ungroup()
+
+# Function to create the plot for each CellLine
+# Directory where you want to save the plots
+output_dir <- file.path(paths$supplementary_dir, "MPRA_activator_suppressor_plots")
+
+# Create the directory if it doesn't exist
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
+create_plot <- function(data, cell_line, limits) {
+  limit_values <- limits %>% dplyr::filter(CellLine == cell_line)
+  
+  ggplot(data[data$CellLine == cell_line, ], 
+         aes(x = Rank, y = Avg_Exp, color = Type_Strand)) +
+    geom_point(alpha = 0.5) +      # Add points for each Exp value
+    geom_line(alpha = 0.7) +       # Connect the points with a line
+    geom_hline(yintercept = limit_values$Q1, linetype = "dashed", color = "blue") +
+    geom_hline(yintercept = limit_values$Q3, linetype = "dashed", color = "blue") +
+    geom_hline(yintercept = limit_values$upper_limit, linetype = "dotted", color = "red") +
+    geom_hline(yintercept = limit_values$lower_limit, linetype = "dotted", color = "red") +
+    labs(title = paste(cell_line, "Ranked Allelic log2(RNA/DNA)"),
+         x = "Rank (Highest to Lowest Exp)",
+         y = "Expression (Exp)") +
+    theme_minimal()
+}
+
+# Create and save the plots for each CellLine
+cell_lines <- unique(MPRA_data_clean_sorted$CellLine)
+
+for (cell_line in cell_lines) {
+  plot <- create_plot(MPRA_data_clean_sorted, cell_line, limits)
+  
+  # Build a filename (e.g., "CellLine_A.png")
+  file_name <- paste0(gsub("[^A-Za-z0-9_]+", "_", cell_line), ".png")
+  file_path <- file.path(output_dir, file_name)
+  
+  # Save plot
+  ggsave(
+    filename = file_path,
+    plot = plot,
+    width = 8,
+    height = 6,
+    dpi = 300
+  )
+}
+
+```
+
+
+Now some code for plotting Violin plots
+
+```{r}
+# Create a violin plot
+ggplot(MPRA_data_variants[which(MPRA_data_variants$Variant == "rs11133729" & MPRA_data_variants$CellLine == "PANC1"),], aes(x = Type_Strand, y = AdjustedExp)) +
+  geom_violin(trim = FALSE, fill = "skyblue", color = "black") +
+  labs(title = "Violin Plot", x = "Category", y = "Value") +
+  theme_minimal()
+```
+Add in r2 values for each of the 10 Lindstroem signals;
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(LDlinkR)
+library(dplyr)
+
+# Define the target SNPs
+target_snps <- c("rs10069690", "rs465498", "rs2853677", "rs35033501",
+                 "rs7705526", "rs192723047", "rs35226131", "rs35334674", "rs3888705", "rs148487301")
+
+# Combine target SNPs with rsIDs from combined_results
+all_snps <- c(target_snps, unique(combined_results$rsID))
+
+# Filter non-chr5 SNPs
+non_chr5_snps <- c(unique(chr5_tags$Variant[which(chr5_tags$CHROM != 5)]))
+all_chr5_snps <- all_snps[!all_snps %in% non_chr5_snps]  # Only keep chr5 SNPs
+
+# # Add columns to the dataframe for each target SNP
+# for (snp in target_snps) {
+#   combined_results[[snp]] <- NA  # Initialize new columns for r² values
+# }
+
+# Function to calculate LDmatrix and extract r² values for chr5 SNPs
+get_ldmatrix_r2 <- function(rsids) {
+  tryCatch({
+    result <- LDmatrix(rsids, pop = c("CEU", "TSI", "FIN", "GBR", "IBS"), token = ldlink_token, r2d = "r2", genome_build = "grch37")
+    return(result)
+  }, error = function(e) {
+    return(NULL)  # Return NULL in case of error
+  })
+}
+
+# Call LDmatrix to get the r² values for all chr5 SNPs
+ld_matrix_result <- get_ldmatrix_r2(all_chr5_snps)
+
+keep_columns <- c("RS_number", as.character(target_snps))
+
+ld_matrix_result <- ld_matrix_result %>%
+  dplyr::select(c(keep_columns))
+
+combined_results <- combined_results %>%
+  mutate(RS_number = rsID) %>%
+  left_join(ld_matrix_result, by = "RS_number")
+  
+
+```
+
+
+
+OK, bring in the CRISPRi Screening data and look for intersects
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(dplyr)
+library(readr)
+
+# Directory containing the bed files
+bed_directory <- paths$crispri_intersect_dir
+
+# List all bed files in the directory
+bed_files <- list.files(path = bed_directory, pattern = "\\.bed$", full.names = TRUE)
+
+# Function to extract cell line name from filename and load the bed file
+load_bed_with_cell_line <- function(bed_file) {
+  # Extract the base filename
+  file_name <- basename(bed_file)
+  
+  # Extract the cell line (first element of filename before the '_')
+  cell_line <- strsplit(file_name, "_")[[1]][1]
+  
+  # Read in the bed file
+  bed_data <- read_tsv(bed_file, col_names = FALSE)  # Assuming no header in bed files
+  
+  # Add a column for the cell line
+  bed_data <- bed_data %>% mutate(cell_line = cell_line)
+  
+  return(bed_data)
+}
+
+# Apply the function to load all bed files and combine them into one dataframe
+all_bed_data <- lapply(bed_files, load_bed_with_cell_line) %>%
+  bind_rows()  # Combine all dataframes into one
+
+# View the first few rows of the combined data
+head(all_bed_data)
+
+
+```
+
+look for intersections with CRISPRi depletion peaks
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(GenomicRanges)
+library(dplyr)
+
+# Ensure hg19_positions is merged correctly
+hg19_positions <- chr5_tags %>%
+  dplyr::select(Variant, POS) %>%
+  rename(rsID = Variant) %>%
+  distinct()
+
+# Prepare the combined_results_bed as GRanges object
+combined_results_bed <- combined_results %>%
+  left_join(hg19_positions, by = "rsID") %>%
+  mutate(chrom = "chr5", 
+         start = POS, 
+         end = POS + 1) %>%  # Adding 1 to start to define a valid BED region
+  dplyr::select(chr = chrom, start, end, rsID) %>%
+  filter(rsID %in% all_chr5_snps) %>%
+  distinct()
+
+# Convert combined_results_bed to GRanges object
+combined_granges <- GRanges(
+  seqnames = combined_results_bed$chr,
+  ranges = IRanges(start = combined_results_bed$start, end = combined_results_bed$end),
+  rsID = combined_results_bed$rsID
+)
+
+# Convert all_bed_data to GRanges object
+all_bed_granges <- GRanges(
+  seqnames = all_bed_data$X1,
+  ranges = IRanges(start = all_bed_data$X2, end = all_bed_data$X3),
+  P = all_bed_data$X4,
+  cell_line = all_bed_data$cell_line
+)
+
+# Find overlaps between combined_results_bed and all_bed_data
+overlaps <- findOverlaps(combined_granges, all_bed_granges)
+
+# Extract overlapping SNPs and the corresponding P-values and cell lines
+overlapping_snp_granges <- combined_granges[queryHits(overlaps)]
+overlapping_bed_granges <- all_bed_granges[subjectHits(overlaps)]
+
+# Create a data frame of overlapping SNPs, P-values, and cell lines
+overlap_df <- data.frame(
+  rsID = mcols(overlapping_snp_granges)$rsID,
+  P = mcols(overlapping_bed_granges)$P,
+  cell_line = mcols(overlapping_bed_granges)$cell_line
+)
+
+# Group by rsID and ensure that all cell lines are retained while finding the minimum P-value for each SNP in each cell line
+smallest_p_values <- overlap_df %>%
+  group_by(rsID, cell_line) %>%
+  summarize(min_P = min(P)) %>%  # Find the smallest P-value for each rsID in each cell line
+  ungroup()
+
+# Merge the smallest P-values and corresponding cell lines back into the original combined results
+combined_results_intersect <- combined_results_bed %>%
+  left_join(smallest_p_values, by = "rsID")
+
+# View the updated dataframe with smallest P-values per cell line
+head(combined_results_intersect)
+
+# Perform a left join between combined_results and combined_results_intersect based on rsID and cell_line
+final_combined_results <- combined_results %>%
+  left_join(combined_results_intersect, by = c("rsID", "CellLine" = "cell_line"))
+
+# View the final dataframe with the additional P-value column
+head(final_combined_results)
+
+
+```
+
+Now tidy up the combined results file with CRISPRi intersect and produce summary tables for each cell line
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(dplyr)
+
+# Function to assign categories based on both orientations and CRISPRi significance
+assign_category <- function(df) {
+  fwd_significant <- any(df$fwd_MPRA_Significant == TRUE, na.rm = TRUE)  # Handle NAs
+  rev_significant <- any(df$rev_MPRA_Significant == TRUE, na.rm = TRUE)  # Handle NAs
+  crispri_significant <- any(!is.na(df$min_P) & df$min_P > 0, na.rm = TRUE)  # Handle NAs
+
+  if (fwd_significant & rev_significant & crispri_significant) {
+    return('1A')
+  } else if ((fwd_significant | rev_significant) & crispri_significant) {
+    return('1B')
+  } else if (fwd_significant & rev_significant) {
+    return('2A')
+  } else if (fwd_significant | rev_significant) {
+    return('2B')
+  } else if (crispri_significant) {
+    return('3')
+  } else {
+    return('None')
+  }
+}
+
+# Apply categorization to the dataset
+categorized_results <- final_combined_results %>%
+  group_by(rsID, CellLine) %>%
+  mutate(Category = assign_category(cur_data())) %>%
+  ungroup()
+
+# Summarize the number of SNPs for each category per cell line
+summary_per_cellline <- categorized_results %>%
+  group_by(CellLine, Category) %>%
+  summarise(SNP_Count = n_distinct(rsID)) %>%
+  spread(key = Category, value = SNP_Count, fill = 0)  # Fill missing categories with 0
+
+# View the summary
+print(summary_per_cellline)
+
+
+
+```
+Volcano plots for each Cell Line
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+library(ggplot2)
+library(dplyr)
+
+# List of SNPs to highlight
+highlight_snps <- c(
+  "rs37005", "rs62332591", "rs56023411", "rs421629", "rs74682426", 
+  "rs11133729", "rs4449583", "rs414965", "rs37011", "rs2736122", "rs383009"
+)
+
+# Assign Category based on the updated criteria for each rsID
+final_combined_results <- final_combined_results %>%
+  group_by(rsID, CellLine) %>%
+  mutate(
+    fwd_significant = any(MPRA_Significant == "Y" & Orientation == "fwd"),
+    rev_significant = any(MPRA_Significant == "Y" & Orientation == "rev"),
+    crispri_significant = any(!is.na(min_P)),  # CRISPRi significance based on a non-NA value in min_P
+    Category = case_when(
+      fwd_significant & rev_significant & crispri_significant ~ "1A",
+      (fwd_significant | rev_significant) & crispri_significant ~ "1B",
+      fwd_significant & rev_significant & !crispri_significant ~ "2A",
+      (fwd_significant | rev_significant) & !crispri_significant ~ "2B",
+      !fwd_significant & !rev_significant & crispri_significant ~ "3",
+      TRUE ~ "None"
+    )
+  ) %>%
+  ungroup()
+
+# Ensure the P-value transformation: -log10(PValue) for correct orientation
+final_combined_results <- final_combined_results %>%
+  mutate(transformed_PValue = log10(-log10(PValue)))  # Correct transformation
+
+# Create a color palette for the categories
+category_colors <- c(
+  "1A" = "red",
+  "1B" = "blue",
+  "2A" = "green",
+  "2B" = "purple",
+  "3" = "orange",
+  "None" = "gray"
+)
+
+# Function to create volcano plots for each cell line
+create_volcano_plot <- function(cell_line_data, cell_line) {
+  ggplot(cell_line_data, aes(x = Log2FoldChange, y = transformed_PValue)) +
+    geom_point(aes(color = Category), size = 2, alpha = 0.8) +
+    scale_color_manual(values = category_colors) +
+    labs(
+      title = paste("Volcano Plot for", cell_line),
+      x = "Log2 Fold Change",
+      y = "-log10(PValue)"
+    ) +
+theme_minimal() +
+    theme(legend.position = "right") +
+    geom_hline(yintercept = log10(-log10(0.01)), linetype = "dashed", color = "red")# +  # Significance threshold line
+    # Highlight the specific SNPs
+    # geom_point(data = cell_line_data %>% filter(rsID %in% highlight_snps), color = "black", size = 3) +
+    # geom_text_repel(
+    #   data = cell_line_data %>% filter(rsID %in% highlight_snps),
+    #   aes(label = rsID),
+    #   size = 4,
+    #   nudge_y = 0.5,  # Adjust for better text placement
+    #   box.padding = 0.2,
+    #   max.overlaps = 10
+    #)
+}
+# Create volcano plots for each cell line
+cell_lines <- unique(final_combined_results$CellLine)
+
+# Loop through each cell line and generate a volcano plot
+for (cell_line in cell_lines) {
+  # Filter data for the specific cell line
+  cell_line_data <- final_combined_results %>% filter(CellLine == cell_line)
+  
+  # Create the volcano plot
+  plot <- create_volcano_plot(cell_line_data, cell_line)
+  
+  # Print the plot or save it (uncomment below to save each plot)
+  print(plot)
+  # ggsave(filename = paste0("volcano_", cell_line, ".png"), plot = plot, width = 8, height = 6)
+}
+
+
+```
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+# List of SNPs to highlight
+highlight_snps <- c("rs37005", "rs62332591", "rs56023411", "rs421629", 
+                    "rs74682426", "rs11133729", "rs4449583", "rs414965", 
+                    "rs37011", "rs2736122", "rs383009")
+
+# Filter the final_combined_results for the highlighted SNPs
+filtered_snps <- final_combined_results %>%
+  filter(rsID %in% highlight_snps)
+
+# Select relevant columns for the summary
+summary_columns <- c('rsID', 'CellLine', 'Category', 'Log2FoldChange', 
+                     'PValue', 'min_P', 'MPRA_Significant', 
+                     'fwd_MPRA_Significant', 'rev_MPRA_Significant', 
+                     'both_MPRA_Significant')
+
+# Generate the summary dataframe for highlighted SNPs
+snp_summary <- filtered_snps %>%
+  dplyr::select(all_of(summary_columns))
+
+# View the summary table
+print(snp_summary)
+
+```
+
+Integrate motifbreakR results for the SNPs. 
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true") && identical(tolower(Sys.getenv("RUN_MOTIFBREAKR", "false")), "true")}
+# Ensure BiocManager is installed for Bioconductor packages
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+# Define CRAN and Bioconductor packages required
+cran_packages <- c("tidyverse", "TFMPvalue", "knitr", "rmarkdown")
+bioconductor_packages <- c("BiocParallel", "motifStack", "BSgenome", "BiocGenerics",
+                           "Biostrings", "GenomeInfoDb", "GenomicRanges", "Gviz", 
+                           "S4Vectors", "rtracklayer", "IRanges", "MotifDb", 
+                           "BSgenome.Hsapiens.UCSC.hg19", "SNPlocs.Hsapiens.dbSNP.20120608",
+                           "SNPlocs.Hsapiens.dbSNP155.GRCh37", "VariantAnnotation", 
+                           "matrixStats", "BiocStyle", "motifbreakR", 
+                           "BSgenome.Hsapiens.UCSC.hg19", "SNPlocs.Hsapiens.dbSNP155.GRCh37", 
+                           "GenomicRanges", "plyranges")
+
+# Install CRAN packages not already installed
+for (pkg in cran_packages) {
+    if (!require(pkg, character.only = TRUE, quietly = TRUE))
+        install.packages(pkg)
+}
+
+# Install Bioconductor packages not already installed
+for (pkg in bioconductor_packages) {
+    if (!require(pkg, character.only = TRUE, quietly = TRUE))
+        BiocManager::install(pkg)
+}
+
+# Load libraries
+library(motifbreakR)
+library(BSgenome.Hsapiens.UCSC.hg19)
+library(SNPlocs.Hsapiens.dbSNP155.GRCh37)
+library(tidyverse)
+library(GenomicRanges)
+
+
+```
+
+Create a SNP granges object
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true") && identical(tolower(Sys.getenv("RUN_MOTIFBREAKR", "false")), "true")}
+# Create a data frame of SNPs
+snps <- c(unique(combined_results$rsID))
+
+snps.mb <- snps.from.rsid(snps,
+                               dbSNP = SNPlocs.Hsapiens.dbSNP155.GRCh37,
+                               search.genome = BSgenome.Hsapiens.UCSC.hg19)
+head(snps.mb)
+```
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true") && identical(tolower(Sys.getenv("RUN_MOTIFBREAKR", "false")), "true")}
+# Perform motifbreakR analysis for selected SNPs
+data(MotifDb)
+data(hocomoco)
+MotifDb_HS <-  subset(MotifDb, organism =='Hsapiens') # Subset to only HSapiens matrices
+all_hocomoco <- subset(MotifDb_HS, grepl("HOCOMOCO", dataSource, ignore.case =TRUE))
+
+
+result_MotifDb_hocomoco<- motifbreakR(snps.mb, filterp = TRUE,
+                       threshold = 1e-3, #we perform a rough filter on the results by rounding all values in the PWM to two decimal place, and calculating a scoring threshold based upon that.
+                       pwmList = hocomoco,
+                       method = "ic",
+                       bkg = c(A=0.25, C=0.25, G=0.25, T=0.25),
+                       BPPARAM = BiocParallel::bpparam())
+
+
+result_MotifDb_hocomoco <- calculatePvalue(result_MotifDb_hocomoco, background = c(A=0.25, C=0.25, G=0.25, T=0.25), BPPARAM=BiocParallel::SerialParam(), granularity = 1e-5) # For most purposes a range of 1e-4 to 1e-6 is an acceptable trade off between accuracy and speed.
+
+# Convert GRAnges to df to get closer look
+result_MotifDb_df <- as.data.frame(result_MotifDb_hocomoco, row.names = NULL)
+
+# View the first few rows of the dataframe
+result_MotifDb_df
+
+```
+
+Code to look at CRISPRi screening inter-replicate correlation
+
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+# Required libraries
+library(ggplot2)
+library(readr)
+library(dplyr)
+
+# Function to calculate Pearson correlation and plot hexbin for two replicates
+plot_hexbin <- function(data, x_col, y_col, file_prefix, replicate_pair) {
+  # Calculate Pearson correlation
+  pearson_corr <- cor(data[[x_col]], data[[y_col]], method = "pearson")
+  
+  # Plot hexbin with Pearson correlation
+  plot <- ggplot(data, aes(x = .data[[x_col]], y = .data[[y_col]])) +
+    geom_hex(bins = 30) +
+    labs(title = paste("Pearson Correlation:", round(pearson_corr, 2), "\nReplicate Pair:", replicate_pair),
+         x = paste("Log2FC", x_col), y = paste("Log2FC", y_col)) +
+    theme_minimal() +
+    theme(plot.title = element_text(hjust = 0.5))  # Center the title
+  
+  # Save plot to file
+  ggsave(file.path(paths$crisprsurf_qc_dir, paste0(basename(file_prefix), "_", replicate_pair, "_hexplot.png")), plot)
+  
+  # Return the Pearson correlation value
+  return(pearson_corr)
+}
+
+# Function to process each file and calculate correlations for all replicate pairs
+process_file <- function(file_path) {
+  # Read the CSV file
+  sgRNA_data <- read_csv(file_path)
+  
+  # Ensure that the log2fc columns exist
+  required_columns <- c("Log2FC_Replicate1", "Log2FC_Replicate2", "Log2FC_Replicate3")
+  if (!all(required_columns %in% colnames(sgRNA_data))) {
+    stop("The file does not contain the required log2fc columns.")
+  }
+  
+  # File prefix for saving plots
+  file_prefix <- tools::file_path_sans_ext(file_path)
+  
+  # Calculate Pearson correlations and create hexbin plots for each pair of replicates
+  cor_1_2 <- plot_hexbin(sgRNA_data, "Log2FC_Replicate1", "Log2FC_Replicate2", file_prefix, "Rep1_vs_Rep2")
+  cor_1_3 <- plot_hexbin(sgRNA_data, "Log2FC_Replicate1", "Log2FC_Replicate3", file_prefix, "Rep1_vs_Rep3")
+  cor_2_3 <- plot_hexbin(sgRNA_data, "Log2FC_Replicate2", "Log2FC_Replicate3", file_prefix, "Rep2_vs_Rep3")
+  
+  # Return a summary of the Pearson correlations
+  return(data.frame(Replicate_Pair = c("Rep1_vs_Rep2", "Rep1_vs_Rep3", "Rep2_vs_Rep3"),
+                    Pearson_Correlation = c(cor_1_2, cor_1_3, cor_2_3)))
+}
+
+# Main function to iterate over directories and process each experiment
+process_directories <- function(directory_path) {
+  # Get list of subdirectories
+  subdirs <- list.dirs(directory_path, full.names = TRUE, recursive = FALSE)
+  
+  # Store results
+  results <- data.frame(Experiment = character(), Replicate_Pair = character(), Pearson_Correlation = numeric())
+  
+  # Iterate over each subdirectory
+  for (subdir in subdirs) {
+    file_path <- file.path(subdir, "sgRNAs_summary_table.csv")
+    
+    if (file.exists(file_path)) {
+      cat("Processing:", file_path, "\n")
+      # Process file and get correlations
+      experiment_results <- process_file(file_path)
+      experiment_name <- basename(subdir)
+      
+      # Add experiment name to the results
+      experiment_results <- experiment_results %>%
+        mutate(Experiment = experiment_name)
+      
+      # Append results to the summary dataframe
+      results <- rbind(results, experiment_results)
+    } else {
+      cat("No sgRNAs_summary_table.csv found in", subdir, "\n")
+    }
+  }
+  
+  # Return all correlations for summary
+  return(results)
+}
+
+# Set your base directory path
+base_directory <- paths$crisprsurf_dir
+
+# Run the main function
+results_summary <- process_directories(base_directory)
+
+# Print out the results summary
+print(results_summary)
+
+```
+
+Experimental CRISPRi QC stats from CRISPR SURF
+```{r, eval = identical(tolower(Sys.getenv("MPRA_NOTEBOOK_RUN_EXTERNAL", "false")), "true")}
+# Load necessary libraries
+library(dplyr)
+library(readr)
+
+# Define the function to process each significant_regions.csv file
+process_csv <- function(file_path) {
+  # Read the file using readr to handle irregular columns
+  df <- read_csv(file_path)
+  
+  # Ensure numeric columns for calculations
+  df$Start <- as.numeric(df$Start)
+  df$Stop <- as.numeric(df$Stop)
+  df$Supporting_sgRNAs <- as.numeric(df$Supporting_sgRNAs)
+  df$FDR <- as.character(df$FDR)
+  
+  # Calculate region length
+  df$Region_Length <- df$Stop - df$Start
+  
+  # Filter out rows with missing values in critical columns
+  df <- df %>% filter(!is.na(Supporting_sgRNAs), !is.na(Region_Length))
+  
+  # Group by direction (positive/negative)
+  summary_stats <- df %>%
+    group_by(Direction, FDR) %>%
+    summarise(
+      Avg_Region_Size = mean(Region_Length, na.rm = TRUE),
+      Supporting_sgRNAs_IQR = IQR(Supporting_sgRNAs, na.rm = TRUE),
+      Region_Length_IQR = IQR(Region_Length, na.rm = TRUE),
+      Total_Observed_Elements = dplyr::n(),  # Total number of observed elements
+      Median_Region_Length = median(Region_Length, na.rm = TRUE),  # Median length of regions
+      Median_Supporting_sgRNAs = median(Supporting_sgRNAs, na.rm = TRUE)  # Median number of supporting sgRNAs
+    )
+  
+  return(summary_stats)
+}
+
+# Function to loop through directories and summarize the significant_regions.csv files
+summarize_directories <- function(base_dir) {
+  # Get all directories in the base directory
+  dirs <- list.dirs(base_dir, full.names = TRUE, recursive = FALSE)
+  
+  # Initialize an empty list to hold results
+  all_summaries <- list()
+  
+  # Loop through each directory
+  for (dir in dirs) {
+    # Define the path to the significant_regions.csv file
+    csv_file <- file.path(dir, "significant_regions.csv")
+    
+    # Check if the file exists
+    if (file.exists(csv_file)) {
+      # Process the file and store the summary
+      summary <- process_csv(csv_file)
+      summary$Directory <- basename(dir)
+      
+      # Append the result to the list
+      all_summaries[[length(all_summaries) + 1]] <- summary
+    }
+  }
+  
+  # Combine all summaries into a single dataframe
+  final_summary <- bind_rows(all_summaries)
+  
+  return(final_summary)
+}
+
+# Example usage
+base_dir <- paths$crisprsurf_dir
+final_summary <- summarize_directories(base_dir)
+
+# Print the final summary
+print(final_summary)
+
+```
+GViz plot for PANC1

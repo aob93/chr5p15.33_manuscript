@@ -1,0 +1,14 @@
+name: chr5p15-mpra-core
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - r-base>=4.3
+  - r-dplyr
+  - r-readr
+  - r-stringr
+  - r-tidyr
+  - r-corrplot
+  - r-lmtest
+  - r-sandwich
+  - r-openxlsx

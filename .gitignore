@@ -1,0 +1,13 @@
+.Rhistory
+.RData
+.Rproj.user/
+.nextflow*
+.snakemake/
+.DS_Store
+work/
+results/
+reports/
+*.html
+*.nb.html
+*.log
+*.tmp
